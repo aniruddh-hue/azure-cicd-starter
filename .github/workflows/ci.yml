@@ -1,11 +1,16 @@
-# Step 2: CI. Runs lint + tests on every push and pull request.
-# Cost: Rs 0 (GitHub Actions is free for public repos, 2,000 free minutes/month for private).
-name: CI
+# CI: lint, test and audit on every push and pull request.
+# CD: deploy to Azure App Service (F1 Free) after CI passes on main.
+# Cost: Rs 0 (GitHub Actions is free for public repos; F1 App Service is free).
+name: CI/CD
 
 on:
   push:
     branches: [main]
   pull_request:
+
+env:
+  AZURE_WEBAPP_NAME: cicd-starter-2919
+  AZURE_RESOURCE_GROUP: rg-cicd-starter
 
 jobs:
   test:
@@ -26,6 +31,46 @@ jobs:
 
       - name: Test
         run: pytest -v
-        
+
       - name: Security audit
         run: pip-audit -r requirements.txt
+
+  deploy:
+    # Only runs if the test job passed...
+    needs: test
+    # ...and only for pushes to main (not for pull requests).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # lets the job ask GitHub for an OIDC token
+      contents: read    # lets the job check out the code
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Azure (OIDC, no password)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Tell Azure to pip install requirements.txt during deploy
+        run: |
+          az webapp config appsettings set \
+            -g "$AZURE_RESOURCE_GROUP" -n "$AZURE_WEBAPP_NAME" \
+            --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true -o none
+
+      - name: Deploy code to App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          package: .
+
+      - name: Smoke test (is the live app healthy?)
+        run: |
+          url="https://${AZURE_WEBAPP_NAME}.azurewebsites.net/health"
+          for i in $(seq 1 18); do
+            if curl -fsS "$url"; then echo; echo "Live app is healthy"; exit 0; fi
+            echo "Not ready yet (attempt $i), waiting 10s..."; sleep 10
+          done
+          echo "App did not become healthy in 3 minutes"; exit 1
