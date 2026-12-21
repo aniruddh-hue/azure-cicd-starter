@@ -1,0 +1,107 @@
+# Azure DevOps (Azure Pipelines) version of .github/workflows/ci.yml.
+# Same app, same checks, same Azure target, so you can compare the two tools.
+#
+# Mapping to GitHub Actions:
+#   workflow file        -> this azure-pipelines.yml
+#   job "test"           -> stage Build (job Test)
+#   job "deploy"         -> stage Deploy (deployment job bound to environment "production")
+#   azure/login + secrets-> service connection "sc-cicd-starter" (workload identity federation = OIDC)
+#   GitHub environments  -> Azure DevOps Environments (approvals are set in the UI, not in YAML)
+#   actions/upload-artifact -> PublishPipelineArtifact
+#
+# Cost: Rs 0. Free tier = 1 Microsoft-hosted job, 1,800 min/month, 60 min per run.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+variables:
+  azureServiceConnection: sc-cicd-starter   # name you give the service connection
+  webAppName: cicd-starter-2919
+  resourceGroup: rg-cicd-starter
+  pythonVersion: "3.12"
+
+stages:
+  - stage: Build
+    jobs:
+      - job: Test
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(pythonVersion)
+
+          - script: pip install -r requirements-dev.txt
+            displayName: Install dependencies
+
+          - script: ruff check .
+            displayName: Lint
+
+          - script: pytest -v --junitxml=test-results.xml
+            displayName: Test
+
+          # Azure DevOps shows these in a "Tests" tab on the run (GitHub needs a 3rd-party action for this).
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFiles: test-results.xml
+
+          - script: pip-audit -r requirements.txt
+            displayName: Security audit
+
+          # Zip only the app files and hand them to the Deploy stage.
+          - task: ArchiveFiles@2
+            inputs:
+              rootFolderOrFile: $(Build.SourcesDirectory)
+              includeRootFolder: false
+              archiveFile: $(Build.ArtifactStagingDirectory)/app.zip
+
+          - publish: $(Build.ArtifactStagingDirectory)/app.zip
+            artifact: app
+
+  - stage: Deploy
+    dependsOn: Build
+    # Only for pushes/merges to main, never for pull requests.
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: DeployWeb
+        pool:
+          vmImage: ubuntu-latest
+        environment: production   # created automatically on first run; add approvals on it in the UI
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # The artifact "app" is downloaded automatically to $(Pipeline.Workspace)/app
+                - task: AzureCLI@2
+                  displayName: Tell Azure to pip install requirements.txt during deploy
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az webapp config appsettings set \
+                        -g "$(resourceGroup)" -n "$(webAppName)" \
+                        --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true -o none
+
+                - task: AzureWebApp@1
+                  displayName: Deploy code to App Service
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: webAppLinux
+                    appName: $(webAppName)
+                    package: $(Pipeline.Workspace)/app/app.zip
+
+                - script: |
+                    url="https://$(webAppName).azurewebsites.net/health"
+                    for i in $(seq 1 18); do
+                      if curl -fsS "$url"; then echo; echo "Live app is healthy"; exit 0; fi
+                      echo "Not ready yet (attempt $i), waiting 10s..."; sleep 10
+                    done
+                    echo "App did not become healthy in 3 minutes"; exit 1
+                  displayName: Smoke test (is the live app healthy?)
